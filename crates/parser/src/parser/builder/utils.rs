@@ -95,6 +95,13 @@ fn trim_ignored_end(text: &str) -> usize {
     if !text.ends_with(is_ignored_char) {
         return text.len();
     }
+    // Fast path: without any '#' before it, the last non-ignored character
+    // cannot be in a comment, so it is the end of the last token.
+    let last_end = text.trim_end_matches(is_ignored_char).len();
+    if !text[..last_end].contains('#') {
+        return last_end;
+    }
+    // Otherwise, scan tokens from the start to tell comments from '#' in strings.
     let mut end = 0;
     let mut rest = text;
     while let Some(c) = rest.chars().next() {
@@ -202,6 +209,9 @@ mod tests {
         assert_eq!(trimmed("foo # comment\n  # another\n "), "foo");
         assert_eq!(trimmed("foo\u{FEFF} "), "foo");
         assert_eq!(trimmed(" \n"), "");
+        assert_eq!(trimmed("foo\n  bar # comment\r\n"), "foo\n  bar");
+        assert_eq!(trimmed("foo \"#\" bar\n"), "foo \"#\" bar");
+        assert_eq!(trimmed("\"\"\"a\n#b\n\"\"\" \n"), "\"\"\"a\n#b\n\"\"\"");
     }
 
     #[test]
