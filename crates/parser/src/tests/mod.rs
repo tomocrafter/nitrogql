@@ -647,3 +647,155 @@ mod spans {
         assert_eq!(error_text("query Foo {"), "");
     }
 }
+
+#[cfg(test)]
+mod lexical {
+    use crate::parser::parse_operation_document;
+    use nitrogql_ast::{
+        operation_ext::{ExecutableDefinitionExt, OperationDocumentExt},
+        selection_set::{Field, Selection},
+        value::Value,
+    };
+    use nitrogql_error::PositionedError;
+
+    fn fields<'a, 'src>(doc: &'a OperationDocumentExt<'src>) -> Vec<&'a Field<'src>> {
+        let ExecutableDefinitionExt::OperationDefinition(op) = &doc.definitions[0] else {
+            panic!("expected an operation");
+        };
+        op.selection_set
+            .selections
+            .iter()
+            .map(|selection| match selection {
+                Selection::Field(field) => field,
+                _ => panic!("expected a field"),
+            })
+            .collect()
+    }
+
+    /// Parses given value as an argument and returns it in the form of `Debug`
+    /// without positions.
+    fn parse_value(value: &str) -> String {
+        let source = format!("{{ field(arg: {value}) }}");
+        let doc = parse_operation_document(&source, 0).unwrap();
+        let field = fields(&doc)[0];
+        let (_, value) = &field.arguments.as_ref().unwrap().arguments[0];
+        match value {
+            Value::StringValue(value) => format!("String({:?})", value.value),
+            Value::IntValue(value) => format!("Int({})", value.value),
+            Value::FloatValue(value) => format!("Float({})", value.value),
+            _ => panic!("unexpected value {value:?}"),
+        }
+    }
+
+    #[test]
+    fn string_values() {
+        for (source, value) in [
+            (r#""""#, ""),
+            (r#""a""#, "a"),
+            (r#""abc def""#, "abc def"),
+            (r#""\"""#, "\""),
+            (r#""a\nb""#, "a\nb"),
+            (r#""ab\"""#, "ab\""),
+            (r#""\"ab""#, "\"ab"),
+            (r#""\\\/\b\f\r\t""#, "\\/\u{8}\u{c}\r\t"),
+            (r#""\u00e9\u{1F600}x""#, "é😀x"),
+            (r#""日本語 😀""#, "日本語 😀"),
+            (r##""#{}[]""##, "#{}[]"),
+        ] {
+            assert_eq!(
+                parse_value(source),
+                format!("String({value:?})"),
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
+    fn block_string_values() {
+        // Checks where a block string ends (an escaped `"""` does not end it).
+        // The value is currently the text between the delimiters as written:
+        // indentation and escaped delimiters are not processed.
+        for (source, value) in [
+            (r#""""""""#, ""),
+            (r#""""a "b" c""""#, r#"a "b" c"#),
+            (r#""""a \""" b""""#, r#"a \""" b"#),
+            ("\"\"\"\n  a\n  b\n\"\"\"", "\n  a\n  b\n"),
+        ] {
+            assert_eq!(
+                parse_value(source),
+                format!("String({value:?})"),
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
+    fn number_values() {
+        for (source, value) in [
+            ("0", "Int(0)"),
+            ("-0", "Int(-0)"),
+            ("123", "Int(123)"),
+            ("1.5", "Float(1.5)"),
+            ("-1.0", "Float(-1.0)"),
+            ("1e5", "Float(1e5)"),
+            ("1.5E-3", "Float(1.5E-3)"),
+            ("1e+5", "Float(1e+5)"),
+        ] {
+            assert_eq!(parse_value(source), value, "{source}");
+        }
+    }
+
+    #[test]
+    fn aliases() {
+        let doc = parse_operation_document("{ a: b, c d : e f # comment\n : g(x: 1) }", 0).unwrap();
+        let names: Vec<_> = fields(&doc)
+            .into_iter()
+            .map(|field| (field.alias.map(|alias| alias.name), field.name.name))
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                (Some("a"), "b"),
+                (None, "c"),
+                (Some("d"), "e"),
+                (Some("f"), "g")
+            ]
+        );
+    }
+
+    #[test]
+    fn syntax_errors() {
+        for (source, (line, column), message) in [
+            ("query {\n", (1, 0), "expected Selection"),
+            ("{ a: }", (0, 5), "expected Name"),
+            ("{ a(b: ) }", (0, 7), "expected Value"),
+            ("{ a(b: \"abc) }\n", (0, 14), "expected StringCharacter"),
+            ("{ a(b: \"a\\qb\") }", (0, 9), "expected StringCharacter"),
+            ("{ a(b: \"\"\"abc) }", (0, 8), "expected StringCharacter"),
+            (
+                "{ a b c",
+                (0, 7),
+                "expected SelectionSet, Selection, Arguments, or Directive",
+            ),
+            ("query Q($a: ) { a }", (0, 12), "expected Type"),
+            ("{ a(b: 1.2.3) }", (0, 7), "expected Value"),
+            // `#import` is only allowed at the top level
+            (
+                "{\n  #import Foo from \"./foo.graphql\"\n  a\n}",
+                (1, 32),
+                "unexpected NormalStringCharacter",
+            ),
+        ] {
+            let error: PositionedError = parse_operation_document(source, 0).unwrap_err().into();
+            let position = error.position().unwrap();
+            assert_eq!((position.line, position.column), (line, column), "{source}");
+            assert_eq!(
+                parse_operation_document(source, 0)
+                    .unwrap_err()
+                    .into_message(),
+                message,
+                "{source}"
+            );
+        }
+    }
+}
