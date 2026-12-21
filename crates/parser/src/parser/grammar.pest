@@ -5,41 +5,55 @@
 
 // B.3 Lexical Tokens
 
-WHITESPACE = _{ "\u{FEFF}" | "\u{0009}" | " " | NEWLINE | "," }
-COMMENT = _{ "#" ~ " "* ~ !ext_ImportStatementContent ~ CommentCharacter* ~ NEWLINE }
+// The most common characters are written as ranges: pest matches a range without
+// the string comparison it does for a literal. (Ranges make more code, though, and
+// this rule is inlined everywhere, so the rest are left as literals.)
+WHITESPACE = _{ ' '..' ' | '\t'..'\n' | "\r" | "," | "\u{FEFF}" }
+COMMENT = _{ "#" ~ " "* ~ !ext_ImportStatementContent ~ CommentCharacters ~ NEWLINE }
 // COMMENT = _{ "#" ~ !ext_KEYWORD_import  ~ CommentCharacter* ~ NEWLINE }
-CommentCharacter = { !NEWLINE ~ ANY }
+// Written with `(!(...) ~ ANY)*`, which pest turns into a fast search for the line terminators.
+// This only happens in atomic rules (`@`), so this rule is not silent.
+CommentCharacters = @{ (!("\n" | "\r") ~ ANY)* }
 
 Token = { Punctuator | Name | IntValue | FloatValue | StringValue }
 Punctuator = { "!" | "$" | "&" | "(" | ")" | "..." | ":" | "=" | "@" | "[" | "]" | "{" | "|" | "}" }
+// Helper rules used only inside atomic rules are silent:
+// it saves pest's per-rule bookkeeping, and such rules never appear in error messages anyway.
 Name = @{ NameStart ~ NameContinue* }
-NameStart = @{ ASCII_ALPHA | "_" }
-NameContinue = @{ ASCII_ALPHANUMERIC | "_" }
+NameStart = _{ 'a'..'z' | 'A'..'Z' | "_" }
+NameContinue = _{ 'a'..'z' | 'A'..'Z' | '0'..'9' | "_" }
 
 IntValue = @{ IntegerPart ~ !("." | NameStart) }
-IntegerPart = @{ "-"? ~ ( "0" | (ASCII_NONZERO_DIGIT ~ ASCII_DIGIT*)) }
+IntegerPart = _{ "-"? ~ ( "0" | ('1'..'9' ~ ASCII_DIGIT*)) }
 
-FloatValue = @{
-  (IntegerPart ~ FractionalPart ~ ExponentPart ~ !("." | NameStart) ) |
-  (IntegerPart ~ FractionalPart ~ !("." | NameStart) ) |
-  (IntegerPart ~ ExponentPart ~ !("." | NameStart) )
-}
-FractionalPart = @{ "." ~ ASCII_DIGIT* }
-ExponentPart = @{ ^"e" ~ ("+" | "-")? ~ ASCII_DIGIT+ }
+FloatValue = @{ IntegerPart ~ (FractionalPart ~ ExponentPart? | ExponentPart) ~ !("." | NameStart) }
+FractionalPart = _{ "." ~ ASCII_DIGIT* }
+ExponentPart = _{ ^"e" ~ ("+" | "-")? ~ ASCII_DIGIT+ }
 
 StringValue = ${ EmptyStringValue | NormalStringValue | BlockStringValue }
 EmptyStringValue = @{ "\"\"" ~ !("\"") }
-BlockStringValue = @{ "\"\"\"" ~ BlockStringCharacter* ~ "\"\"\"" }
-NormalStringValue = ${ "\"" ~ StringCharacter+ ~ "\"" }
+// Written with `(!(...) ~ ANY)*`, which pest turns into a fast search for the delimiters.
+BlockStringValue = @{
+  "\"\"\"" ~
+  (!("\"\"\"" | "\\\"\"\"") ~ ANY)* ~
+  ("\\\"\"\"" ~ (!("\"\"\"" | "\\\"\"\"") ~ ANY)*)* ~
+  "\"\"\""
+}
+NormalStringValue = ${ "\"" ~ (NormalStringCharacters | StringCharacter)+ ~ "\"" }
+// A run of characters other than '"', '\\' and line terminators,
+// except the last one, which is left to StringCharacter.
+// This is silent so that a run does not produce a token for each character.
+// The last character is left so that it still produces a token: error messages can
+// point at it (e.g. "unexpected NormalStringCharacter" for a misplaced #import).
+NormalStringCharacters = _{ (NormalStringCharacterSilent ~ &NormalStringCharacterSilent)+ }
+NormalStringCharacterSilent = _{
+  ']'..'\u{10FFFF}' | '#'..'[' | '\u{0E}'..'!' | '\u{00}'..'\u{09}' | '\u{0B}'..'\u{0C}'
+}
 StringCharacter = ${
   EscapedUnicodeBrace |
   EscapedUnicode4 |
   EscapedCharacter | 
   NormalStringCharacter
-}
-BlockStringCharacter = @{
-  !"\"\"\"" ~
-  ("\\\"\"\"" | ANY)
 }
 
 EscapedUnicodeBrace = ${ "\\u" ~ "{" ~ EscapedUnicodeBraceDigits ~ "}" }
@@ -93,8 +107,9 @@ SelectionSet = { "{" ~ Selection+ ~ "}"}
 
 Selection = { Field | FragmentSpread | InlineFragment }
 
-Field = { Alias? ~ Name ~ Arguments? ~ Directives? ~ SelectionSet? }
-Alias = { Name ~ ":" }
+// The first Name is the alias if followed by ":" and another Name.
+// (Not written as `Alias? ~ Name` to avoid parsing the name twice.)
+Field = { Name ~ (":" ~ Name)? ~ Arguments? ~ Directives? ~ SelectionSet? }
 Arguments = { "(" ~ Argument+ ~ ")" }
 Argument = { Name ~ ":" ~ Value }
 

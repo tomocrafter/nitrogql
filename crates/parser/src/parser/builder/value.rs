@@ -101,38 +101,47 @@ pub fn build_string_value(pair: Pair<Rule>, file: usize) -> StringValue {
             }
         }
         Rule::NormalStringValue => {
-            let characters = pair.into_inner();
-            let value = characters
-                .map(|pair| {
-                    let pair = pair.only_child();
-                    match pair.as_rule() {
-                        Rule::EscapedUnicodeBrace => {
-                            let pair = pair.only_child();
-                            let code = u32::from_str_radix(pair.as_str(), 16).unwrap();
-                            char::from_u32(code).expect("Invalid character code")
-                        }
-                        Rule::EscapedUnicode4 => {
-                            // removes \u
-                            let (_, code_str) = pair.as_str().split_at(2);
-                            let code = u32::from_str_radix(code_str, 16).unwrap();
-                            char::from_u32(code).expect("Invalid character code")
-                        }
-                        Rule::EscapedCharacter => match pair.as_str() {
-                            "\\\"" => '"',
-                            "\\\\" => '\\',
-                            "\\/" => '/',
-                            "\\b" => '\u{0008}',
-                            "\\f" => '\u{000c}',
-                            "\\n" => '\n',
-                            "\\r" => '\r',
-                            "\\t" => '\t',
-                            c => panic!("Unknown escape sequence '{}'", c),
-                        },
-                        Rule::NormalStringCharacter => pair.as_str().chars().next().unwrap(),
-                        rule => panic!("Unexpected rule {:?}", rule),
+            // Characters in a run of normal characters (except the last one) do not
+            // produce tokens. Text between tokens is copied from the source.
+            let span = pair.as_span();
+            let source = span.get_input();
+            // skip the opening quote
+            let mut last_end = span.start() + 1;
+            let mut value = String::with_capacity(span.end() - last_end);
+            for pair in pair.into_inner() {
+                let pair_span = pair.as_span();
+                value.push_str(&source[last_end..pair_span.start()]);
+                last_end = pair_span.end();
+                let pair = pair.only_child();
+                value.push(match pair.as_rule() {
+                    Rule::EscapedUnicodeBrace => {
+                        let pair = pair.only_child();
+                        let code = u32::from_str_radix(pair.as_str(), 16).unwrap();
+                        char::from_u32(code).expect("Invalid character code")
                     }
-                })
-                .collect();
+                    Rule::EscapedUnicode4 => {
+                        // removes \u
+                        let (_, code_str) = pair.as_str().split_at(2);
+                        let code = u32::from_str_radix(code_str, 16).unwrap();
+                        char::from_u32(code).expect("Invalid character code")
+                    }
+                    Rule::EscapedCharacter => match pair.as_str() {
+                        "\\\"" => '"',
+                        "\\\\" => '\\',
+                        "\\/" => '/',
+                        "\\b" => '\u{0008}',
+                        "\\f" => '\u{000c}',
+                        "\\n" => '\n',
+                        "\\r" => '\r',
+                        "\\t" => '\t',
+                        c => panic!("Unknown escape sequence '{}'", c),
+                    },
+                    Rule::NormalStringCharacter => pair.as_str().chars().next().unwrap(),
+                    rule => panic!("Unexpected rule {:?}", rule),
+                });
+            }
+            // skip the closing quote
+            value.push_str(&source[last_end..span.end() - 1]);
             StringValue { position, value }
         }
         rule => panic!("Unexpected rule as a child of StringValue: {:?}", rule),

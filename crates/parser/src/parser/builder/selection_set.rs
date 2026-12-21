@@ -29,19 +29,20 @@ pub fn build_selection_set(pair: Pair<Rule>, file: usize) -> SelectionSet {
 }
 
 fn build_field(pair: Pair<Rule>, file: usize) -> Field {
-    let (alias, name, arguments, directives, selection_set) = parts!(
+    let (first_name, second_name, arguments, directives, selection_set) = parts!(
         pair,
-        Alias opt,
         Name,
+        Name opt,
         Arguments opt,
         Directives opt,
         SelectionSet opt
     );
+    let (alias, name) = match second_name {
+        Some(name) => (Some(first_name), name),
+        None => (None, first_name),
+    };
     Field {
-        alias: alias.map(|pair| {
-            let name_pair = pair.only_child();
-            name_pair.to_ident(file)
-        }),
+        alias: alias.map(|pair| pair.to_ident(file)),
         name: name.to_ident(file),
         arguments: arguments.map(|pair| build_arguments(pair, file)),
         directives: directives.map_or(vec![], |pair| build_directives(pair, file)),
