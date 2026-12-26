@@ -1109,7 +1109,6 @@ name = "sourcemap-writer"
 version = "0.1.0"
 dependencies = [
  "json-writer",
- "lru",
  "nitrogql-ast",
  "nitrogql-utils",
 ]
