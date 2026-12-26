@@ -1,6 +1,10 @@
-use std::collections::HashMap;
+use std::{borrow::Cow, collections::HashMap};
 
-use nitrogql_ast::type_system::{TypeDefinition, TypeSystemDefinition, TypeSystemDocument};
+use graphql_type_system::Schema;
+use nitrogql_ast::{
+    base::Pos,
+    type_system::{TypeDefinition, TypeSystemDefinition, TypeSystemDocument},
+};
 use nitrogql_config_file::{Config, ScalarTypeConfig, TypeTarget};
 use nitrogql_semantics::ast_to_type_system;
 use sourcemap_writer::SourceMapWriter;
@@ -70,8 +74,24 @@ where
     }
 
     pub fn print_document(&mut self, document: &TypeSystemDocument) -> SchemaTypePrinterResult<()> {
-        let schema = ast_to_type_system(document);
+        self.print_document_with_schema(document, &ast_to_type_system(document))
+    }
+
+    /// Variant of `print_document` for callers that already have the type system of the document.
+    /// `schema` must be the one converted from `document`.
+    pub fn print_document_with_schema<'src>(
+        &mut self,
+        document: &'src TypeSystemDocument<'src>,
+        schema: &'src Schema<Cow<'src, str>, Pos>,
+    ) -> SchemaTypePrinterResult<()> {
         self.print_prelude(document);
+
+        let mut context = SchemaTypePrinterContext::new(
+            &self.options,
+            document,
+            schema,
+            TypeTarget::OperationInput,
+        );
 
         for target in [
             TypeTarget::OperationInput,
@@ -79,24 +99,20 @@ where
             TypeTarget::ResolverInput,
             TypeTarget::ResolverOutput,
         ] {
-            writeln!(self.writer, "export declare namespace {target} {{");
+            context.type_target = target;
+            self.writer.write("export declare namespace ");
+            self.writer.write(target.as_str());
+            self.writer.write(" {\n");
             self.writer.indent();
-            let context = SchemaTypePrinterContext::new(&self.options, document, &schema, target);
             for def in document.definitions.iter() {
                 def.print_type(&context, self.writer)?;
                 self.writer.write("\n");
             }
             self.writer.dedent();
-            writeln!(self.writer, "}}\n");
+            self.writer.write("}\n\n");
         }
 
-        let context = SchemaTypePrinterContext::new(
-            &self.options,
-            document,
-            &schema,
-            // target is dummy
-            TypeTarget::OperationOutput,
-        );
+        // Representatives do not depend on the target of the context.
         for def in document.definitions.iter() {
             def.print_representative(&context, self.writer)?;
             self.writer.write("\n");

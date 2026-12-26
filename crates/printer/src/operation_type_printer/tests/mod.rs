@@ -1401,6 +1401,117 @@ fn print_document(document: &OperationDocument, options: OperationTypePrinterOpt
     result
 }
 
+/// Types printed directly are the same as ones printed from `TSType`.
+mod direct_printing {
+    use nitrogql_ast::operation::{FragmentDefinition, OperationDefinition};
+    use sourcemap_writer::SpanWriter;
+
+    use super::*;
+    use crate::{
+        FragmentTypes, OperationTypePrinterError, OperationTypeSource, SchemaTypeSource,
+        print_types_with_source, ts_types::TSType,
+    };
+
+    /// Type source that does not override the methods that print types.
+    struct ViaTSType<'a, 'src>(SchemaTypeSource<'a, 'src>);
+
+    impl OperationTypeSource for ViaTSType<'_, '_> {
+        type Error = OperationTypePrinterError;
+        fn uses_schema_types(&self) -> bool {
+            self.0.uses_schema_types()
+        }
+        fn operation_result_type(
+            &self,
+            operation: &OperationDefinition,
+        ) -> Result<TSType, Self::Error> {
+            self.0.operation_result_type(operation)
+        }
+        fn operation_variables_type(
+            &self,
+            operation: &OperationDefinition,
+        ) -> Result<TSType, Self::Error> {
+            self.0.operation_variables_type(operation)
+        }
+        fn fragment_types(
+            &self,
+            fragment: &FragmentDefinition,
+            export_tree: bool,
+        ) -> Result<FragmentTypes, Self::Error> {
+            self.0.fragment_types(fragment, export_tree)
+        }
+    }
+
+    #[test]
+    fn same_as_ts_type() {
+        let schema = type_system_from(
+            r#"
+            type Query { node: Node nodes: [[Item]!] empty: Empty matrix: [[Int!]]! }
+            interface Node { id: ID! }
+            interface Empty { id: ID! }
+            union Item = A | B
+            type A implements Node {
+                "ID of A"
+                id: ID!
+                old: String @deprecated
+                "Old one"
+                older: [String] @deprecated(reason: "Use old")
+                a: A!
+            }
+            type B implements Node { id: ID! b: Int }
+            "#,
+        );
+        let schema = ast_to_type_system(&schema);
+        let doc = parse_operation_document(
+            r#"
+            query Q($x: Boolean!) {
+                __typename
+                node { id type: __typename ... on A { id: id old a { a { id } a { older } } } }
+                nodes { ...ItemFragment ... on B { b @skip(if: $x) alias: b @include(if: $x) } }
+                empty { id }
+                matrix
+            }
+            fragment ItemFragment on Item { ... on A { renamed: older older } }
+            "#,
+            0,
+        )
+        .unwrap();
+        let (doc, _) = resolve_operation_extensions(doc).unwrap();
+        for export_fragment_trees in [false, true] {
+            let options = OperationTypePrinterOptions {
+                export_fragment_trees,
+                ..OperationTypePrinterOptions::default()
+            };
+            let types = || SchemaTypeSource::new(&options, &schema, &doc);
+            let mut direct = SpanWriter::new();
+            print_types_with_source(&options, types(), &doc, &mut direct).unwrap();
+            let mut via_ts_type = SpanWriter::new();
+            print_types_with_source(&options, ViaTSType(types()), &doc, &mut via_ts_type).unwrap();
+            assert_eq!(direct.into_parts(), via_ts_type.into_parts());
+        }
+    }
+
+    #[test]
+    fn unknown_fragment_in_unmatched_fragment() {
+        // Spreads in fragments that do not match the parent type are checked, too.
+        let schema = type_system();
+        let schema = ast_to_type_system(&schema);
+        let doc = parse_operation_document("{ me { ... on Bot { ...Unknown } } }", 0).unwrap();
+        let (doc, _) = resolve_operation_extensions(doc).unwrap();
+        let mut result = String::new();
+        let error = print_types_for_operation_document(
+            OperationTypePrinterOptions::default(),
+            &schema,
+            &doc,
+            &mut JustWriter::new(&mut result),
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.message.to_string(),
+            "Fragment 'Unknown' is not defined"
+        );
+    }
+}
+
 /// Mappings of named definitions point to their names.
 mod mappings {
     use super::*;

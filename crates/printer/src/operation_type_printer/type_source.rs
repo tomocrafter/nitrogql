@@ -10,16 +10,18 @@ use nitrogql_ast::{
     OperationDocument,
     base::Pos,
     operation::{ExecutableDefinition, FragmentDefinition, OperationDefinition, OperationType},
+    selection_set::{Selection, SelectionSet},
 };
+use sourcemap_writer::SourceMapWriter;
 
 use crate::ts_types::TSType;
 
 use super::{
     error::OperationTypePrinterError,
-    fragment_imports::exported_fragment_tree,
+    fragment_imports::{exported_fragment_tree, is_imported_fragment},
     selection_tree::{
         GenerateSelectionTreeTypeContext, SelectionTree, generate_selection_tree_type,
-        generate_unrendered_branches_type, render_type,
+        generate_unrendered_branches_type, print_selection_tree_type, render_type,
     },
     type_printer::{
         QueryTypePrinterContext, get_type_for_selection_set, get_type_for_variable_definitions,
@@ -52,6 +54,28 @@ pub trait OperationTypeSource {
         fragment: &FragmentDefinition,
         export_tree: bool,
     ) -> Result<FragmentTypes, Self::Error>;
+    /// Prints the type of the result of given operation.
+    /// The output is the same as that of the type returned by `operation_result_type`.
+    fn print_operation_result_type(
+        &self,
+        operation: &OperationDefinition,
+        writer: &mut impl SourceMapWriter,
+    ) -> Result<(), Self::Error> {
+        self.operation_result_type(operation)?.print_type(writer);
+        Ok(())
+    }
+    /// Prints the type of the data of given fragment, and returns its selection tree.
+    /// The output and the tree are the same as those returned by `fragment_types`.
+    fn print_fragment_data_type(
+        &self,
+        fragment: &FragmentDefinition,
+        export_tree: bool,
+        writer: &mut impl SourceMapWriter,
+    ) -> Result<Option<TSType>, Self::Error> {
+        let types = self.fragment_types(fragment, export_tree)?;
+        types.data.print_type(writer);
+        Ok(types.tree)
+    }
 }
 
 /// Types of a fragment.
@@ -79,6 +103,8 @@ pub struct SchemaTypeSource<'a, 'src> {
     options: &'a OperationTypePrinterOptions,
     schema: &'a Schema<Cow<'src, str>, Pos>,
     fragment_definitions: HashMap<&'src str, &'a FragmentDefinition<'src>>,
+    /// Whether the document may have `@skip` or `@include`.
+    has_skip_or_include: bool,
 }
 
 impl<'a, 'src> SchemaTypeSource<'a, 'src> {
@@ -87,7 +113,7 @@ impl<'a, 'src> SchemaTypeSource<'a, 'src> {
         schema: &'a Schema<Cow<'src, str>, Pos>,
         operation: &'a OperationDocument<'src>,
     ) -> Self {
-        let fragment_definitions = operation
+        let fragment_definitions: HashMap<_, _> = operation
             .definitions
             .iter()
             .filter_map(|def| match def {
@@ -97,10 +123,24 @@ impl<'a, 'src> SchemaTypeSource<'a, 'src> {
                 }
             })
             .collect();
+        // Unknown fragments may have the directives, too.
+        // Errors for them are reported when looking for the directives.
+        let is_unknown_fragment = |name: &str| {
+            !fragment_definitions.contains_key(name)
+                && !is_imported_fragment(&options.fragment_imports, name)
+        };
+        let has_skip_or_include = operation.definitions.iter().any(|def| {
+            let selection_set = match def {
+                ExecutableDefinition::OperationDefinition(def) => &def.selection_set,
+                ExecutableDefinition::FragmentDefinition(def) => &def.selection_set,
+            };
+            has_skip_or_include(selection_set, &is_unknown_fragment)
+        });
         Self {
             options,
             schema,
             fragment_definitions,
+            has_skip_or_include,
         }
     }
 
@@ -109,6 +149,7 @@ impl<'a, 'src> SchemaTypeSource<'a, 'src> {
             options: self.options,
             schema: self.schema,
             fragment_definitions: &self.fragment_definitions,
+            has_skip_or_include: self.has_skip_or_include,
         }
     }
 
@@ -119,6 +160,85 @@ impl<'a, 'src> SchemaTypeSource<'a, 'src> {
             fragment_imports: &self.options.fragment_imports,
         }
     }
+
+    /// Selection tree of the result of given operation.
+    fn operation_selection_tree<'op>(
+        &self,
+        operation: &OperationDefinition<'op>,
+    ) -> Result<SelectionTree<Cow<'op, str>>, OperationTypePrinterError>
+    where
+        'src: 'op,
+    {
+        let root_types = self.schema.root_types().unwrap_or_default();
+        let parent_type = select_root_type(&root_types, operation.operation_type);
+        let parent_type = Type::NonNull(Box::new(NonNullType::from(Type::Named(NamedType::from(
+            parent_type.clone(),
+        )))));
+        get_type_for_selection_set(
+            &self.type_printer_context(),
+            &operation.selection_set,
+            &parent_type,
+        )
+    }
+
+    /// Selection tree of the data of given fragment,
+    /// and the type of the tree to export if `export_tree` is true.
+    fn fragment_selection_tree<'op>(
+        &self,
+        fragment: &FragmentDefinition<'op>,
+        export_tree: bool,
+    ) -> Result<(SelectionTree<Cow<'op, str>>, Option<TSType>), OperationTypePrinterError>
+    where
+        'src: 'op,
+    {
+        let parent_type = Type::Named(NamedType::from(Node::from(
+            fragment.type_condition.name,
+            fragment.type_condition.position,
+        )));
+        let SelectionTree::Object(branches) = get_type_for_selection_set(
+            &self.type_printer_context(),
+            &fragment.selection_set,
+            &parent_type,
+        )?
+        else {
+            unreachable!("selection tree of a named type is an object");
+        };
+        let exported_tree = export_tree.then(|| {
+            generate_unrendered_branches_type(&self.selection_tree_type_context(), &branches)
+        });
+        // Data of a fragment is never null.
+        let selection = SelectionTree::NonNull(Box::new(SelectionTree::Object(branches)));
+        Ok((selection, exported_tree))
+    }
+}
+
+/// Type of the data of given fragment, which refers to the tree exported from the module.
+fn rendered_exported_tree(fragment: &FragmentDefinition) -> TSType {
+    render_type(TSType::Raw(exported_fragment_tree(fragment.name.name)))
+}
+
+/// Returns whether given selection set has `@skip` or `@include`.
+/// Fragment spreads are not followed, but ones of unknown fragments are regarded as having them.
+fn has_skip_or_include(
+    selection_set: &SelectionSet,
+    is_unknown_fragment: &impl Fn(&str) -> bool,
+) -> bool {
+    selection_set.selections.iter().any(|selection| {
+        selection
+            .directives()
+            .iter()
+            .any(|directive| matches!(directive.name.name, "skip" | "include"))
+            || match selection {
+                Selection::Field(field) => field
+                    .selection_set
+                    .as_ref()
+                    .is_some_and(|set| has_skip_or_include(set, is_unknown_fragment)),
+                Selection::InlineFragment(fragment) => {
+                    has_skip_or_include(&fragment.selection_set, is_unknown_fragment)
+                }
+                Selection::FragmentSpread(spread) => is_unknown_fragment(spread.fragment_name.name),
+            }
+    })
 }
 
 impl OperationTypeSource for SchemaTypeSource<'_, '_> {
@@ -132,19 +252,9 @@ impl OperationTypeSource for SchemaTypeSource<'_, '_> {
         &self,
         operation: &OperationDefinition,
     ) -> Result<TSType, Self::Error> {
-        let root_types = self.schema.root_types().unwrap_or_default();
-        let parent_type = select_root_type(&root_types, operation.operation_type);
-        let parent_type = Type::NonNull(Box::new(NonNullType::from(Type::Named(NamedType::from(
-            parent_type.clone(),
-        )))));
-        let operation_type = get_type_for_selection_set(
-            &self.type_printer_context(),
-            &operation.selection_set,
-            &parent_type,
-        )?;
         Ok(generate_selection_tree_type(
             &self.selection_tree_type_context(),
-            &operation_type,
+            &self.operation_selection_tree(operation)?,
         ))
     }
 
@@ -165,30 +275,42 @@ impl OperationTypeSource for SchemaTypeSource<'_, '_> {
         fragment: &FragmentDefinition,
         export_tree: bool,
     ) -> Result<FragmentTypes, Self::Error> {
-        let parent_type = Type::Named(NamedType::from(Node::from(
-            fragment.type_condition.name,
-            fragment.type_condition.position,
-        )));
-        let SelectionTree::Object(branches) = get_type_for_selection_set(
-            &self.type_printer_context(),
-            &fragment.selection_set,
-            &parent_type,
-        )?
-        else {
-            unreachable!("selection tree of a named type is an object");
-        };
-        let context = self.selection_tree_type_context();
-        let tree = export_tree.then(|| generate_unrendered_branches_type(&context, &branches));
-        // Data of a fragment is never null.
-        let selection = SelectionTree::NonNull(Box::new(SelectionTree::Object(branches)));
+        let (selection, tree) = self.fragment_selection_tree(fragment, export_tree)?;
         let data = match tree {
             // The data is the rendered tree, which would print the exported tree again.
-            Some(_) if selection.has_fragment_refs() => {
-                render_type(TSType::Raw(exported_fragment_tree(fragment.name.name)))
-            }
-            _ => generate_selection_tree_type(&context, &selection),
+            Some(_) if selection.has_fragment_refs() => rendered_exported_tree(fragment),
+            _ => generate_selection_tree_type(&self.selection_tree_type_context(), &selection),
         };
         Ok(FragmentTypes { data, tree })
+    }
+
+    fn print_operation_result_type(
+        &self,
+        operation: &OperationDefinition,
+        writer: &mut impl SourceMapWriter,
+    ) -> Result<(), Self::Error> {
+        print_selection_tree_type(
+            &self.selection_tree_type_context(),
+            &self.operation_selection_tree(operation)?,
+            writer,
+        );
+        Ok(())
+    }
+
+    fn print_fragment_data_type(
+        &self,
+        fragment: &FragmentDefinition,
+        export_tree: bool,
+        writer: &mut impl SourceMapWriter,
+    ) -> Result<Option<TSType>, Self::Error> {
+        let (selection, tree) = self.fragment_selection_tree(fragment, export_tree)?;
+        match tree {
+            Some(_) if selection.has_fragment_refs() => {
+                rendered_exported_tree(fragment).print_type(writer)
+            }
+            _ => print_selection_tree_type(&self.selection_tree_type_context(), &selection, writer),
+        }
+        Ok(tree)
     }
 }
 
