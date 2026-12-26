@@ -60,7 +60,10 @@ pub trait OperationTypeSource {
         &self,
         operation: &OperationDefinition,
         writer: &mut impl SourceMapWriter,
-    ) -> Result<(), Self::Error> {
+    ) -> Result<(), Self::Error>
+    where
+        Self: Sized,
+    {
         self.operation_result_type(operation)?.print_type(writer);
         Ok(())
     }
@@ -71,7 +74,10 @@ pub trait OperationTypeSource {
         fragment: &FragmentDefinition,
         export_tree: bool,
         writer: &mut impl SourceMapWriter,
-    ) -> Result<Option<TSType>, Self::Error> {
+    ) -> Result<Option<TSType>, Self::Error>
+    where
+        Self: Sized,
+    {
         let types = self.fragment_types(fragment, export_tree)?;
         types.data.print_type(writer);
         Ok(types.tree)
@@ -103,8 +109,8 @@ pub struct SchemaTypeSource<'a, 'src> {
     options: &'a OperationTypePrinterOptions,
     schema: &'a Schema<Cow<'src, str>, Pos>,
     fragment_definitions: HashMap<&'src str, &'a FragmentDefinition<'src>>,
-    /// Whether the document may have `@skip` or `@include`.
-    has_skip_or_include: bool,
+    /// Whether any fragment definition in the document may have `@skip` or `@include`.
+    fragments_have_skip_or_include: bool,
 }
 
 impl<'a, 'src> SchemaTypeSource<'a, 'src> {
@@ -129,28 +135,41 @@ impl<'a, 'src> SchemaTypeSource<'a, 'src> {
             !fragment_definitions.contains_key(name)
                 && !is_imported_fragment(&options.fragment_imports, name)
         };
-        let has_skip_or_include = operation.definitions.iter().any(|def| {
-            let selection_set = match def {
-                ExecutableDefinition::OperationDefinition(def) => &def.selection_set,
-                ExecutableDefinition::FragmentDefinition(def) => &def.selection_set,
-            };
-            has_skip_or_include(selection_set, &is_unknown_fragment)
-        });
+        let fragments_have_skip_or_include = fragment_definitions
+            .values()
+            .any(|def| has_skip_or_include(&def.selection_set, &is_unknown_fragment));
         Self {
             options,
             schema,
             fragment_definitions,
-            has_skip_or_include,
+            fragments_have_skip_or_include,
         }
     }
 
-    fn type_printer_context(&self) -> QueryTypePrinterContext<'_, 'src, Cow<'src, str>> {
+    fn is_unknown_fragment(&self, name: &str) -> bool {
+        !self.fragment_definitions.contains_key(name)
+            && !is_imported_fragment(&self.options.fragment_imports, name)
+    }
+
+    fn type_printer_context(
+        &self,
+        has_skip_or_include: bool,
+    ) -> QueryTypePrinterContext<'_, 'src, Cow<'src, str>> {
         QueryTypePrinterContext {
             options: self.options,
             schema: self.schema,
             fragment_definitions: &self.fragment_definitions,
-            has_skip_or_include: self.has_skip_or_include,
+            has_skip_or_include,
         }
+    }
+
+    fn type_printer_context_for(
+        &self,
+        selection_set: &SelectionSet,
+    ) -> QueryTypePrinterContext<'_, 'src, Cow<'src, str>> {
+        let has_skip_or_include = self.fragments_have_skip_or_include
+            || has_skip_or_include(selection_set, &|name| self.is_unknown_fragment(name));
+        self.type_printer_context(has_skip_or_include)
     }
 
     fn selection_tree_type_context(&self) -> GenerateSelectionTreeTypeContext<'_, Cow<'src, str>> {
@@ -175,7 +194,7 @@ impl<'a, 'src> SchemaTypeSource<'a, 'src> {
             parent_type.clone(),
         )))));
         get_type_for_selection_set(
-            &self.type_printer_context(),
+            &self.type_printer_context_for(&operation.selection_set),
             &operation.selection_set,
             &parent_type,
         )
@@ -196,7 +215,7 @@ impl<'a, 'src> SchemaTypeSource<'a, 'src> {
             fragment.type_condition.position,
         )));
         let SelectionTree::Object(branches) = get_type_for_selection_set(
-            &self.type_printer_context(),
+            &self.type_printer_context_for(&fragment.selection_set),
             &fragment.selection_set,
             &parent_type,
         )?
@@ -266,7 +285,7 @@ impl OperationTypeSource for SchemaTypeSource<'_, '_> {
             .variables_definition
             .as_ref()
             .map_or(TSType::empty_object(), |v| {
-                get_type_for_variable_definitions(&self.type_printer_context(), v)
+                get_type_for_variable_definitions(&self.type_printer_context(false), v)
             }))
     }
 
