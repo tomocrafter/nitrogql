@@ -698,6 +698,53 @@ directive @a(b: Int) # repeatable
     }
 
     #[test]
+    fn keywords_after_ignored_text() {
+        // whitespace, commas, byte order marks, and comments with all kinds of line terminators
+        let source =
+            "\u{feff}\"a\", ,\t#type\r#😀\r\n\u{feff}# b\n,scalar A\n\n\n\n\n\n\n\"b\"scalar B";
+        let doc = parse_type_system_document(source, 0).unwrap();
+        let keywords = doc.definitions.iter().map(|definition| {
+            let TypeSystemDefinitionOrExtension::TypeDefinition(TypeDefinition::Scalar(def)) =
+                definition
+            else {
+                panic!("expected a scalar type");
+            };
+            let position = def.scalar_keyword.position;
+            assert_eq!(text(source, &position), "scalar");
+            assert_eq!(def.scalar_keyword.name, "scalar");
+            (position.line, position.column)
+        });
+        assert_eq!(keywords.collect::<Vec<_>>(), [(2, 1), (9, 3)]);
+    }
+
+    #[test]
+    fn lines_and_columns() {
+        // Definitions apart from each other by different numbers of lines
+        let source = (0..10)
+            .map(|i| {
+                let lines = "\n".repeat(i);
+                format!("{lines}\"\"\"{lines}é\"\"\" type T{i} {{ a: Int, {lines} b: Int }}")
+            })
+            .collect::<String>();
+        let doc = parse_type_system_document(&source, 0).unwrap();
+        assert_eq!(doc.definitions.len(), 10);
+        for definition in &doc.definitions {
+            let TypeSystemDefinitionOrExtension::TypeDefinition(TypeDefinition::Object(def)) =
+                definition
+            else {
+                panic!("expected an object type");
+            };
+            let names = def.fields.iter().map(|field| field.name.position);
+            for pos in names.chain([def.position, def.name.position, def.type_keyword.position]) {
+                let before = &source[..pos.span().start];
+                let line_start = before.rfind('\n').map_or(0, |index| index + 1);
+                assert_eq!(pos.line, before.matches('\n').count());
+                assert_eq!(pos.column, before[line_start..].chars().count());
+            }
+        }
+    }
+
+    #[test]
     fn type_system_spans() {
         let source = "type Query {\n  foo(arg: Int = 1): [String!] @deprecated\n}";
         let doc = parse_type_system_document(source, 0).unwrap();
@@ -842,6 +889,10 @@ mod string_escapes {
             string_argument("\"\"\"\r\n\ta\r\tb\n\tc\r\n\"\"\""),
             "a\nb\nc"
         );
+        // on a single line
+        assert_eq!(string_argument("\"\"\" \ta \"\"\""), " \ta ");
+        assert_eq!(string_argument(r#"""" a \n\""" """"#), r#" a \n""" "#);
+        assert_eq!(string_argument("\"\"\" \t\"\"\""), "");
         assert_eq!(string_argument("\"\"\"\"\"\""), "");
         assert_eq!(string_argument("\"\"\"\n  \n\"\"\""), "");
     }

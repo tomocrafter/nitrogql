@@ -121,6 +121,13 @@ impl<'a> Builder<'a> {
 /// Returns the value of a block string from the raw text between its delimiters.
 /// See `BlockStringValue()` in the GraphQL specification.
 fn decode_block_string_value(raw: &str) -> String {
+    // Without line breaks and escape sequences, it is the text itself unless it is blank.
+    if !raw.contains(['\n', '\r', '\\']) {
+        return match raw.trim_start_matches([' ', '\t']) {
+            "" => String::new(),
+            _ => raw.to_owned(),
+        };
+    }
     let mut raw = Cow::Borrowed(raw);
     if raw.contains('\\') {
         raw = raw.replace("\\\"\"\"", "\"\"\"").into();
@@ -167,6 +174,9 @@ fn decode_block_string_value(raw: &str) -> String {
 /// Returns the value of a string from the raw text between its quotes.
 /// Its escape sequences are valid, as the parser checks them.
 fn decode_string_value(raw: &str) -> String {
+    if !raw.contains('\\') {
+        return raw.to_owned();
+    }
     let mut value = String::with_capacity(raw.len());
     let mut rest = raw;
     while let Some((before, escape)) = rest.split_once('\\') {
