@@ -42,16 +42,25 @@ pub fn match_glob_files(root: &Path, globs: &[&str]) -> Result<Vec<PathBuf>, Str
         let root = PathBuf::from(matcher.root());
         // Without a limit, the walk is the same as the one of `globmatch`.
         let max_depth = max_depth(matcher.rest()).unwrap_or(usize::MAX);
+        // On Windows, `globmatch` matches case-insensitively, so a case-sensitive suffix check
+        // would skip matching files.
+        let suffix = if cfg!(windows) {
+            ""
+        } else {
+            literal_suffix(matcher.rest())
+        };
         let walk = Walk {
             root: &root,
             max_depth,
             matcher,
-            suffix: literal_suffix(matcher.rest()),
-            is_suffix_enough: is_recursive_suffix(matcher.rest()),
+            suffix,
+            is_suffix_enough: !cfg!(windows) && is_recursive_suffix(matcher.rest()),
         };
         paths.extend(walk.run());
     }
-    paths.sort_unstable();
+    // Stable sort keeps the representation from the earlier glob when globs overlap
+    // (for example, `./app/**/*.gql` and `app/**/*.gql`).
+    paths.sort();
     paths.dedup();
     Ok(paths)
 }
@@ -98,26 +107,13 @@ impl Queue {
         }
     }
 
-    /// Takes a directory, waiting for other threads to share one if there is none.
-    /// Returns `None` if all threads ran out of directories.
-    /// `is_active` is whether the calling thread is counted in `QueueState::active`.
-    fn take(&self, is_active: &mut bool) -> Option<Dir> {
-        let mut state = self.state.lock().unwrap();
-        if std::mem::take(is_active) {
-            state.active -= 1;
-        }
-        loop {
-            if let Some(dir) = state.dirs.pop() {
-                self.len.store(state.dirs.len(), Ordering::Relaxed);
-                state.active += 1;
-                *is_active = true;
-                return Some(dir);
-            }
-            if state.active == 0 {
-                self.changed.notify_all();
-                return None;
-            }
-            state = self.changed.wait(state).unwrap();
+    /// Returns a guard for taking directories from the queue.
+    /// If the thread panics while active, dropping the guard decrements `active`
+    /// so waiting threads are not left blocked.
+    fn worker(&self) -> ActiveGuard<'_> {
+        ActiveGuard {
+            queue: self,
+            active: false,
         }
     }
 
@@ -136,6 +132,48 @@ impl Queue {
         self.len.store(state.dirs.len(), Ordering::Relaxed);
         drop(state);
         self.changed.notify_all();
+    }
+}
+
+/// Tracks whether a worker thread is counted in `QueueState::active`.
+struct ActiveGuard<'a> {
+    queue: &'a Queue,
+    active: bool,
+}
+
+impl ActiveGuard<'_> {
+    /// Takes a directory, waiting for other threads to share one if there is none.
+    /// Returns `None` if all threads ran out of directories.
+    fn take(&mut self) -> Option<Dir> {
+        let mut state = self.queue.state.lock().unwrap();
+        if std::mem::take(&mut self.active) {
+            state.active -= 1;
+        }
+        loop {
+            if let Some(dir) = state.dirs.pop() {
+                self.queue.len.store(state.dirs.len(), Ordering::Relaxed);
+                state.active += 1;
+                self.active = true;
+                return Some(dir);
+            }
+            if state.active == 0 {
+                self.queue.changed.notify_all();
+                return None;
+            }
+            state = self.queue.changed.wait(state).unwrap();
+        }
+    }
+}
+
+impl Drop for ActiveGuard<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            let mut state = self.queue.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.active -= 1;
+            if state.active == 0 {
+                self.queue.changed.notify_all();
+            }
+        }
     }
 }
 
@@ -191,8 +229,8 @@ impl Walk<'_> {
     fn read_queued_dirs(&self, queue: &Queue) -> Vec<PathBuf> {
         let mut paths = vec![];
         let mut local_dirs = vec![];
-        let mut is_active = false;
-        while let Some(dir) = local_dirs.pop().or_else(|| queue.take(&mut is_active)) {
+        let mut worker = queue.worker();
+        while let Some(dir) = local_dirs.pop().or_else(|| worker.take()) {
             self.read_dir(&dir, &mut local_dirs, &mut paths);
             queue.share(&mut local_dirs);
         }
@@ -471,18 +509,22 @@ mod tests {
                 "app/x/日本語.gql",
                 "app/x/a,b.gql",
                 "app/x/{a}.gql",
+                "app/Query.GQL",
+                "Schema.graphql",
             ],
         );
+        let expected_upper = usize::from(cfg!(windows));
         for (glob, count) in [
-            ("./app/**/*.gql", 6),
-            ("./app/**/*gql", 7),
+            ("./app/**/*.gql", 6 + expected_upper),
+            ("./app/**/*gql", 7 + expected_upper),
             ("./app/**/*語.gql", 1),
             ("./app/**/*,b.gql", 1),
-            ("./app/**/*.{gql,ts}", 8),
-            ("./app/**/*.gq[k-m]", 6),
+            ("./app/**/*.{gql,ts}", 8 + expected_upper),
+            ("./app/**/*.gq[k-m]", 6 + expected_upper),
             ("./app/**/?.gql", 2),
-            ("./app/*.gql", 2),
+            ("./app/*.gql", 2 + expected_upper),
             ("./app/**/*.gql/*", 2),
+            ("./schema.graphql", expected_upper),
             #[cfg(unix)]
             (r"./app/**/*\}.gql", 1),
         ] {
