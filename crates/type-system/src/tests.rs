@@ -114,3 +114,20 @@ fn first_definition_is_kept() {
     assert!(schema.find_field("A", "first").is_some());
     assert!(schema.find_field("A", "second").is_none());
 }
+
+#[test]
+fn map_str_preserves_index_when_names_collide() {
+    let mut fields: Vec<_> = (0..17).map(|idx| field(format!("f{idx}"), idx)).collect();
+    fields.push(field("F0".to_owned(), 17));
+    let schema = schema(vec![
+        interface("I", &[], vec![]),
+        interface("J", &[], vec![]),
+        object("A", &["I", "J", "i"], fields),
+        object("B", &["i"], vec![]),
+    ]);
+    let mapped = schema.map_str(|str| str.to_lowercase());
+    assert_eq!(implementers(&mapped, "i"), ["a", "b"]);
+    assert_eq!(implementers(&mapped, "j"), ["a"]);
+    let found = mapped.find_field("a", "f0").unwrap();
+    assert_eq!(*found.original_node_ref(), 0);
+}

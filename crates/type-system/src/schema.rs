@@ -82,26 +82,6 @@ impl<'a, Str: Text<'a>> SchemaIndex<Str> {
     }
 }
 
-impl<Str> SchemaIndex<Str> {
-    fn map_str<U: Eq + Hash>(&self, f: impl Fn(&Str) -> U) -> SchemaIndex<U> {
-        SchemaIndex {
-            interface_implementers: self
-                .interface_implementers
-                .iter()
-                .map(|(name, implementers)| (f(name), implementers.iter().map(&f).collect()))
-                .collect(),
-            fields: self
-                .fields
-                .iter()
-                .map(|(name, indices)| {
-                    let indices = indices.iter().map(|(name, idx)| (f(name), *idx)).collect();
-                    (f(name), indices)
-                })
-                .collect(),
-        }
-    }
-}
-
 /// Returns fields of an object or interface type. Other types have no fields.
 fn fields_of_type<Str, OriginalNode>(
     def: &TypeDefinition<Str, OriginalNode>,
@@ -136,13 +116,45 @@ where
     where
         U: Eq + Hash,
     {
+        let mut type_definitions =
+            FxHashMap::with_capacity_and_hasher(self.type_definitions.len(), Default::default());
+        let mut orig_type_definitions =
+            FxHashMap::with_capacity_and_hasher(self.type_definitions.len(), Default::default());
+        for (k, v) in &self.type_definitions {
+            type_definitions.insert(f(k), v.as_ref().map(|x| x.map_str(&f)));
+            orig_type_definitions.insert(f(k), v);
+        }
+        let mut interface_implementers = FxHashMap::<U, Vec<U>>::default();
+        let mut fields = FxHashMap::default();
+        for orig_type_name in &self.type_names {
+            let type_name = f(orig_type_name);
+            let Some(orig_def) = orig_type_definitions.get(&type_name) else {
+                continue;
+            };
+            if let TypeDefinition::Object(object) = &***orig_def {
+                for interface in object.interfaces.iter() {
+                    let implementers = interface_implementers
+                        .entry(f(interface.inner_ref()))
+                        .or_default();
+                    let mapped_type_name = f(orig_type_name);
+                    if implementers.last() != Some(&mapped_type_name) {
+                        implementers.push(mapped_type_name);
+                    }
+                }
+            }
+            let type_fields = fields_of_type(orig_def);
+            if type_fields.len() > MAX_FIELDS_FOR_LINEAR_SEARCH {
+                let mut indices =
+                    FxHashMap::with_capacity_and_hasher(type_fields.len(), Default::default());
+                for (idx, field) in type_fields.iter().enumerate() {
+                    indices.entry(f(field.name.inner_ref())).or_insert(idx);
+                }
+                fields.insert(type_name, indices);
+            }
+        }
         Schema {
             description: map_option_node(&self.description, &f),
-            type_definitions: self
-                .type_definitions
-                .iter()
-                .map(|(k, v)| (f(k), v.as_ref().map(|x| x.map_str(&f))))
-                .collect(),
+            type_definitions,
             directive_definitions: self
                 .directive_definitions
                 .iter()
@@ -154,7 +166,10 @@ where
                 .root_types
                 .as_ref()
                 .map(|root_types| root_types.map_str(&f)),
-            index: self.index.map_str(&f),
+            index: SchemaIndex {
+                interface_implementers,
+                fields,
+            },
         }
     }
 }
